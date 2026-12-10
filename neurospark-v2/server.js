@@ -164,131 +164,40 @@ app.post("/api/attempts", startLimiter, (req, res) => {
   }
 });
 
-app.get("/api/attempts/:id", (req, res) => {
-  const attempt = db.prepare("SELECT * FROM attempts WHERE id = ?").get(req.params.id);
-  if (!attempt || attempt.status !== "active") return res.status(404).json({ error: "Assessment session not found or already submitted." });
-  if (Date.now() > attempt.expires_at) return res.status(410).json({ error: "This assessment has expired. Start a new attempt." });
-  res.json({
-    attemptId: attempt.id,
-    candidateName: attempt.candidate_name,
-    questions: JSON.parse(attempt.questions_json),
-    startedAt: attempt.started_at,
-    expiresAt: attempt.expires_at
-  });
-});
 
-app.post("/api/attempts/:id/submit", submitLimiter, (req, res) => {
-  const attempt = db.prepare("SELECT * FROM attempts WHERE id = ?").get(req.params.id);
-  if (!attempt) return res.status(404).json({ error: "Assessment not found." });
-  if (attempt.status !== "active") return res.status(409).json({ error: "This assessment has already been submitted." });
+app.get("/api/certificate/:id", (req, res) => {
+  const row = db.prepare(`
+    SELECT candidate_name, certificate_id, completed_at, result_json
+    FROM attempts WHERE certificate_id = ?
+  `).get(req.params.id);
 
-  const now = Date.now();
-  const rawFlags = Array.isArray(req.body.flags) ? req.body.flags.slice(0, 30) : [];
-  const flags = rawFlags.map(v => String(v).slice(0, 100));
-  if (now - attempt.started_at < 3 * 60 * 1000) flags.push("completed_in_under_3_minutes");
-  const questions = JSON.parse(attempt.questions_json);
-  const key = JSON.parse(attempt.answer_key_json);
-  const answers = (req.body.answers && typeof req.body.answers === "object") ? req.body.answers : {};
-  const byArea = {};
-  let correct = 0;
-
-  for (const q of questions) {
-    const expected = key[q.id];
-    const chosen = answers[q.id];
-    const isCorrect = Boolean(expected && chosen === expected.correctOption);
-    if (isCorrect) correct++;
-    if (!byArea[q.area]) byArea[q.area] = { correct: 0, total: 0 };
-    byArea[q.area].total++;
-    if (isCorrect) byArea[q.area].correct++;
+  if (!row) {
+    return res.status(404).json({ valid: false });
   }
 
-  const reasoningAreas = ["Logical reasoning", "Numerical reasoning", "Verbal reasoning"];
-  const knowledgeAreas = ["Science", "General knowledge"];
-  const sumAreas = areas => areas.reduce((sum, area) => sum + (byArea[area]?.correct || 0), 0);
-  const result = {
-    totalCorrect: correct,
-    totalQuestions: questions.length,
-    percent: Math.round((correct / questions.length) * 100),
-    reasoningCorrect: sumAreas(reasoningAreas),
-    reasoningTotal: 12,
-    knowledgeCorrect: sumAreas(knowledgeAreas),
-    knowledgeTotal: 8,
-    byArea,
-    flags,
-    explanations: questions.map(q => ({
-      prompt: q.prompt,
-      area: q.area,
-      correctAnswer: q.options.find(o => o.id === key[q.id].correctOption)?.label,
-      explanation: key[q.id].explanation,
-      wasCorrect: answers[q.id] === key[q.id].correctOption
-    }))
-  };
-  const certificateId = "NS-" + crypto.randomBytes(5).toString("hex").toUpperCase();
-  db.prepare(`
-    UPDATE attempts SET status = 'completed', flags_json = ?, result_json = ?,
-    certificate_id = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?
-  `).run(JSON.stringify(flags), JSON.stringify(result), certificateId, attempt.id);
+  const result = JSON.parse(row.result_json);
 
   res.json({
-    candidateName: attempt.candidate_name,
-    candidateEmail: attempt.candidate_email,
-    certificateId,
-    completedAt: new Date(now).toISOString(),
-    ...result
+    valid: true,
+    candidateName: row.candidate_name,
+    certificateId: row.certificate_id,
+    completedAt: row.completed_at,
+    score: `${result.totalCorrect}/${result.totalQuestions}`,
+    note: "Completion record only; not a standardized IQ measurement."
   });
 });
 
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
 
-const newsCache = new Map();
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`NeuroSpark running on port ${PORT}`);
 
-const allowedCategories = new Set([
-  "general",
-  "science",
-  "technology",
-  "business",
-  "health",
-  "sports",
-  "entertainment"
-]);
-
-app.get("/api/news", async (req, res) => {
   if (!NEWS_API_KEY) {
-    return res.status(503).json({
-      error: "NewsAPI key is not configured on Render."
-    });
+    console.log("NewsAPI is not configured.");
   }
-
-  const requestedCategory = String(
-    req.query.category || "general"
-  ).toLowerCase();
-
-  const category = allowedCategories.has(requestedCategory)
-    ? requestedCategory
-    : "general";
-
-  // Return cached news if available for less than 5 minutes.
-  const cached = newsCache.get(category);
-
-  if (cached && Date.now() - cached.savedAt < 5 * 60 * 1000) {
-    return res.json(cached.data);
-  }
-
-  try {
-    const url = new URL(
-      "https://newsapi.org/v2/top-headlines"
-    );
-
-    url.searchParams.set("country", "in");
-    url.searchParams.set("category", category);
-    url.searchParams.set("pageSize", "20");
-
-    const response = await fetch(url, {
-      method: "GET",
-      headers: {
-        "X-Api-Key": NEWS_API_KEY,
-        "Accept": "application/json"
-      }
-    });
+});
 
     const data = await response.json();
 
