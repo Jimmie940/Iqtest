@@ -5,6 +5,6 @@
 # Keep this rule above any catch-all SPA rewrite rules.
 [[redirects]]
   from = "/api/*"
-  to = "https://YOUR-NEUROSPARK-API.onrender.com/api/:splat"
+  to = "https://neurospark-api.onrender.com/api/:splat"
   status = 200
   force = true
