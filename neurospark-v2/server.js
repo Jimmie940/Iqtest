@@ -10,7 +10,7 @@ const fs = require("node:fs");
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const NEWS_API_KEY = process.env.NEWS_API_KEY || "";
+const SERPAPI_API_KEY = process.env.SERPAPI_API_KEY || "";
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, "data", "neurospark.sqlite");
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -144,7 +144,7 @@ function cleanCandidate(body) {
   return { name, email };
 }
 
-app.get("/api/health", (req, res) => res.json({ ok: true, newsConfigured: Boolean(NEWS_API_KEY) }));
+app.get("/api/health", (req, res) => res.json({ ok: true, newsConfigured: Boolean(SERPAPI_API_KEY), newsProvider: "SerpApi Google News" }));
 
 app.post("/api/attempts", startLimiter, (req, res) => {
   try {
@@ -239,37 +239,103 @@ app.post("/api/attempts/:id/submit", submitLimiter, (req, res) => {
 });
 
 const newsCache = new Map();
-const allowedCategories = new Set(["general", "science", "technology", "business", "health", "sports", "entertainment"]);
+const allowedCategories = new Set([
+  "general",
+  "science",
+  "technology",
+  "business",
+  "health",
+  "sports",
+  "entertainment"
+]);
+const categoryQueries = {
+  general: "India",
+  science: "India science",
+  technology: "India technology",
+  business: "India business",
+  health: "India health",
+  sports: "India sports",
+  entertainment: "India entertainment"
+};
+
 app.get("/api/news", async (req, res) => {
-  if (!NEWS_API_KEY) return res.status(503).json({ error: "News is not configured yet. Add a regenerated NEWS_API_KEY to the server's .env file." });
-  const category = allowedCategories.has(String(req.query.category || "general")) ? String(req.query.category || "general") : "general";
+  if (!SERPAPI_API_KEY) {
+    return res.status(503).json({
+      error: "SerpApi key is not configured on the Render server."
+    });
+  }
+
+  const requestedCategory = String(req.query.category || "general").toLowerCase();
+  const category = allowedCategories.has(requestedCategory)
+    ? requestedCategory
+    : "general";
+
   const cached = newsCache.get(category);
-  if (cached && Date.now() - cached.savedAt < 20 * 60 * 1000) return res.json(cached.data);
+  if (cached && Date.now() - cached.savedAt < 5 * 60 * 1000) {
+    return res.json(cached.data);
+  }
+
   try {
-    const url = new URL("https://newsapi.org/v2/top-headlines");
-    url.searchParams.set("country", "in");
-    url.searchParams.set("category", category);
-    url.searchParams.set("pageSize", "20");
-    const response = await fetch(url, { headers: { "X-Api-Key": NEWS_API_KEY } });
+    const url = new URL("https://serpapi.com/search.json");
+    url.searchParams.set("engine", "google_news");
+    url.searchParams.set("q", categoryQueries[category]);
+    url.searchParams.set("gl", "in");
+    url.searchParams.set("hl", "en");
+    url.searchParams.set("api_key", SERPAPI_API_KEY);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { "Accept": "application/json" }
+    });
     const data = await response.json();
-    if (!response.ok || data.status !== "ok") {
-      return res.status(response.status || 502).json({ error: data.message || "News provider returned an error." });
+
+    // Never log the request URL because it contains the private API key.
+    console.log("SerpApi Google News diagnostic:", {
+      httpStatus: response.status,
+      searchStatus: data.search_metadata?.status || null,
+      resultCount: Array.isArray(data.news_results) ? data.news_results.length : 0,
+      category,
+      providerError: data.error || null
+    });
+
+    if (!response.ok || data.search_metadata?.status !== "Success") {
+      return res.status(502).json({
+        error: data.error || "SerpApi could not return Google News results.",
+        providerStatus: response.status
+      });
     }
+
+    const articles = (Array.isArray(data.news_results) ? data.news_results : [])
+      .map(article => {
+        const highlighted = article.highlight || {};
+        return {
+          title: article.title || highlighted.title || "Untitled story",
+          description: article.snippet || highlighted.snippet || "",
+          source: article.source?.name || highlighted.source?.name || "News source",
+          url: article.link || highlighted.link || null,
+          image: article.thumbnail || highlighted.thumbnail || article.thumbnail_small || null,
+          publishedAt: article.iso_date || article.date || highlighted.iso_date || highlighted.date || null
+        };
+      })
+      .filter(article => article.url && /^https?:\/\//i.test(article.url));
+
     const clean = {
       updatedAt: new Date().toISOString(),
-      articles: (data.articles || []).map(a => ({
-        title: a.title || "Untitled story",
-        description: a.description || "",
-        source: a.source?.name || "News source",
-        url: a.url,
-        image: a.urlToImage || null,
-        publishedAt: a.publishedAt || null
-      })).filter(a => a.url && /^https?:\/\//i.test(a.url))
+      totalResults: articles.length,
+      articles
     };
-    newsCache.set(category, { savedAt: Date.now(), data: clean });
-    res.json(clean);
+
+    newsCache.set(category, {
+      savedAt: Date.now(),
+      data: clean
+    });
+
+    return res.json(clean);
   } catch (err) {
-    res.status(502).json({ error: "Unable to fetch news right now." });
+    console.error("SerpApi Google News request failed:", err.message);
+    return res.status(502).json({
+      error: "Unable to fetch news from SerpApi. Check the Render logs."
+    });
   }
 });
 
@@ -292,7 +358,7 @@ app.get("/api/certificate/:id", (req, res) => {
 
 app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log(`NeuroSpark running at http://localhost:${PORT}`);
-  if (!NEWS_API_KEY) console.log("NewsAPI is not configured. Add NEWS_API_KEY to .env.");
+  if (!SERPAPI_API_KEY) console.log("SerpApi is not configured. Add SERPAPI_API_KEY to the server environment.");
 });
