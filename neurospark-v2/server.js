@@ -238,61 +238,113 @@ app.post("/api/attempts/:id/submit", submitLimiter, (req, res) => {
   });
 });
 
+
 const newsCache = new Map();
-const allowedCategories = new Set(["general", "science", "technology", "business", "health", "sports", "entertainment"]);
+
+const allowedCategories = new Set([
+  "general",
+  "science",
+  "technology",
+  "business",
+  "health",
+  "sports",
+  "entertainment"
+]);
+
 app.get("/api/news", async (req, res) => {
-  if (!NEWS_API_KEY) return res.status(503).json({ error: "News is not configured yet. Add a regenerated NEWS_API_KEY to the server's .env file." });
-  const category = allowedCategories.has(String(req.query.category || "general")) ? String(req.query.category || "general") : "general";
+  if (!NEWS_API_KEY) {
+    return res.status(503).json({
+      error: "NewsAPI key is not configured on Render."
+    });
+  }
+
+  const requestedCategory = String(
+    req.query.category || "general"
+  ).toLowerCase();
+
+  const category = allowedCategories.has(requestedCategory)
+    ? requestedCategory
+    : "general";
+
+  // Return cached news if available for less than 5 minutes.
   const cached = newsCache.get(category);
-  if (cached && Date.now() - cached.savedAt < 20 * 60 * 1000) return res.json(cached.data);
+
+  if (cached && Date.now() - cached.savedAt < 5 * 60 * 1000) {
+    return res.json(cached.data);
+  }
+
   try {
-    const url = new URL("https://newsapi.org/v2/top-headlines");
+    const url = new URL(
+      "https://newsapi.org/v2/top-headlines"
+    );
+
     url.searchParams.set("country", "in");
     url.searchParams.set("category", category);
     url.searchParams.set("pageSize", "20");
-    const response = await fetch(url, { headers: { "X-Api-Key": NEWS_API_KEY } });
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "X-Api-Key": NEWS_API_KEY,
+        "Accept": "application/json"
+      }
+    });
+
     const data = await response.json();
+
+    // Diagnostic information appears in Render logs.
+    // Never log your API key.
+    console.log("NewsAPI diagnostic:", {
+      httpStatus: response.status,
+      providerStatus: data.status,
+      totalResults: data.totalResults,
+      category: category,
+      errorCode: data.code || null,
+      errorMessage: data.message || null
+    });
+
     if (!response.ok || data.status !== "ok") {
-      return res.status(response.status || 502).json({ error: data.message || "News provider returned an error." });
+      return res.status(502).json({
+        error: data.message || "NewsAPI returned an error.",
+        providerStatus: response.status,
+        providerCode: data.code || null
+      });
     }
+
+    const articles = (Array.isArray(data.articles)
+      ? data.articles
+      : []
+    )
+      .map(article => ({
+        title: article.title || "Untitled story",
+        description: article.description || "",
+        source: article.source?.name || "News source",
+        url: article.url || null,
+        image: article.urlToImage || null,
+        publishedAt: article.publishedAt || null
+      }))
+      .filter(article =>
+        article.url && /^https?:\/\//i.test(article.url)
+      );
+
     const clean = {
       updatedAt: new Date().toISOString(),
-      articles: (data.articles || []).map(a => ({
-        title: a.title || "Untitled story",
-        description: a.description || "",
-        source: a.source?.name || "News source",
-        url: a.url,
-        image: a.urlToImage || null,
-        publishedAt: a.publishedAt || null
-      })).filter(a => a.url && /^https?:\/\//i.test(a.url))
+      totalResults: Number(data.totalResults || 0),
+      articles: articles
     };
-    newsCache.set(category, { savedAt: Date.now(), data: clean });
-    res.json(clean);
+
+    newsCache.set(category, {
+      savedAt: Date.now(),
+      data: clean
+    });
+
+    return res.json(clean);
+
   } catch (err) {
-    res.status(502).json({ error: "Unable to fetch news right now." });
+    console.error("NewsAPI request failed:", err.message);
+
+    return res.status(502).json({
+      error: "Unable to fetch news. Check Render logs."
+    });
   }
-});
-
-app.get("/api/certificate/:id", (req, res) => {
-  const row = db.prepare(`
-    SELECT candidate_name, certificate_id, completed_at, result_json
-    FROM attempts WHERE certificate_id = ?
-  `).get(req.params.id);
-  if (!row) return res.status(404).json({ valid: false });
-  const result = JSON.parse(row.result_json);
-  res.json({
-    valid: true,
-    candidateName: row.candidate_name,
-    certificateId: row.certificate_id,
-    completedAt: row.completed_at,
-    score: `${result.totalCorrect}/${result.totalQuestions}`,
-    note: "Completion record only; not a standardized IQ measurement."
-  });
-});
-
-app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
-
-app.listen(PORT, () => {
-  console.log(`NeuroSpark running at http://localhost:${PORT}`);
-  if (!NEWS_API_KEY) console.log("NewsAPI is not configured. Add NEWS_API_KEY to .env.");
 });
